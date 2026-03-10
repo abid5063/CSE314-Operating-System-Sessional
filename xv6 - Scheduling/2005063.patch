@@ -1,0 +1,520 @@
+diff --git a/Makefile b/Makefile
+index 62fd0f8..f237306 100644
+--- a/Makefile
++++ b/Makefile
+@@ -139,6 +139,8 @@ UPROGS=\
+ 	$U/_grind\
+ 	$U/_wc\
+ 	$U/_zombie\
++	$U/_dummyproc\
++	$U/_testprocinfo\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+@@ -160,7 +162,7 @@ QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
+ 	then echo "-gdb tcp::$(GDBPORT)"; \
+ 	else echo "-s -p $(GDBPORT)"; fi)
+ ifndef CPUS
+-CPUS := 3
++CPUS := 1
+ endif
+ 
+ QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
+diff --git a/kernel/param.h b/kernel/param.h
+index 6624bff..727f8f4 100644
+--- a/kernel/param.h
++++ b/kernel/param.h
+@@ -11,3 +11,10 @@
+ #define NBUF         (MAXOPBLOCKS*3)  // size of disk block cache
+ #define FSSIZE       2000  // size of file system in blocks
+ #define MAXPATH      128   // maximum file path name
++
++
++//offline 
++#define TIME_LIMIT_0 2      
++#define TIME_LIMIT_1 4     
++#define DEFAULT_TICKETS 10  
++#define WAIT_THRESH 6       
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 58a8a0b..bb4dce2 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -124,15 +124,25 @@ allocproc(void)
+ found:
+   p->pid = allocpid();
+   p->state = USED;
++  p->tickets = DEFAULT_TICKETS;             
++            p->original_tickets = DEFAULT_TICKETS;   
++            p->current_tickets = DEFAULT_TICKETS;     
++            p->queue_level = HIGH_PRIORITY;         
++            p->time_slice_used = 0;             
++            p->waiting_time = 0;                
++            p->times_scheduled = 0;            
++            p->queue_ticks[0] = 0;              
++            p->queue_ticks[1] = 0;                
++            p->last_scheduled = 0;   
++
+ 
+-  // Allocate a trapframe page.
+   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
+     freeproc(p);
+     release(&p->lock);
+     return 0;
+   }
+ 
+-  // An empty user page table.
++ 
+   p->pagetable = proc_pagetable(p);
+   if(p->pagetable == 0){
+     freeproc(p);
+@@ -322,6 +332,8 @@ fork(void)
+   np->state = RUNNABLE;
+   release(&np->lock);
+ 
++np->original_tickets=p->original_tickets;
++np->current_tickets=p->original_tickets;
+   return pid;
+ }
+ 
+@@ -441,38 +453,125 @@ wait(uint64 addr)
+ //  - swtch to start running that process.
+ //  - eventually that process transfers control
+ //    via swtch back to the scheduler.
+-void
+-scheduler(void)
+-{
+-  struct proc *p;
+-  struct cpu *c = mycpu();
++// proc.c
+ 
+-  c->proc = 0;
+-  for(;;){
+-    // The most recent process to run may have had interrupts
+-    // turned off; enable them to avoid a deadlock if all
+-    // processes are waiting.
+-    intr_on();
+ 
+-    for(p = proc; p < &proc[NPROC]; p++) {
+-      acquire(&p->lock);
+-      if(p->state == RUNNABLE) {
+-        // Switch to chosen process.  It is the process's job
+-        // to release its lock and then reacquire it
+-        // before jumping back to us.
+-        p->state = RUNNING;
+-        c->proc = p;
+-        swtch(&c->context, &p->context);
+-
+-        // Process is done running for now.
+-        // It should have changed its p->state before coming back.
+-        c->proc = 0;
+-      }
+-      release(&p->lock);
++//offline 
++static unsigned int next = 1;
++
++int random(void) {
++    next = next * 1103515245 + 12345;
++    return (unsigned int)(next / 65536) % 32768;
++}
++
++
++void scheduler(void) {
++    struct proc *p;
++    struct cpu *c = mycpu();
++    c->proc = 0;
++
++    for (;;) {
++        intr_on();
++
++        int found_proc = 0; 
++        
++        while (1) {
++            int total_tickets = 0;
++
++            for (p = proc; p < &proc[NPROC]; p++) {
++                if (p->state == RUNNABLE && p->queue_level == HIGH_PRIORITY) {
++                    total_tickets += p->tickets;
++                }
++            }
++
++            if (total_tickets > 0) {
++                found_proc = 1;
++                int winning_ticket = random() % total_tickets;
++                int ticket_sum = 0;
++
++                for (p = proc; p < &proc[NPROC]; p++) {
++                    if (p->state == RUNNABLE && p->queue_level == HIGH_PRIORITY) {
++                        ticket_sum += p->tickets;
++                        if (ticket_sum > winning_ticket) {
++                            acquire(&p->lock);
++                            if (p->state == RUNNABLE) {
++                                c->proc = p;
++                                p->state = RUNNING;
++                                p->queue_ticks[HIGH_PRIORITY] = 0;
++                                p->times_scheduled++;
++                                p->time_slice_used = 0;
++                                p->last_scheduled = ticks; 
++                                while (p->state == RUNNING && p->queue_ticks[HIGH_PRIORITY] < TIME_LIMIT_0) {
++                                    swtch(&c->context, &p->context);
++                                    p->queue_ticks[HIGH_PRIORITY]++;
++                                    p->time_slice_used++;
++                                }
++
++                                if (p->queue_ticks[HIGH_PRIORITY] >= TIME_LIMIT_0) {
++                                    p->queue_level = LOW_PRIORITY;
++                                    p->current_tickets = p->original_tickets;
++                                }
++
++                                c->proc = 0;
++                            }
++                            release(&p->lock);
++                            //break;
++                        }
++                    }
++                }
++            } else {
++                break;
++            }
++        }
++
++        // Round-Robin 
++        if (!found_proc) {
++            for (p = proc; p < &proc[NPROC]; p++) {
++                if (p->state == RUNNABLE && p->queue_level == LOW_PRIORITY) {
++                    found_proc = 1;
++                    acquire(&p->lock);
++                    if (p->state == RUNNABLE) {
++                        c->proc = p;
++                        p->state = RUNNING;
++                        p->queue_ticks[LOW_PRIORITY] = 0;
++                        p->times_scheduled++;
++                        p->time_slice_used = 0;
++                        p->last_scheduled = ticks;  
++                        while (p->state == RUNNING && p->queue_ticks[LOW_PRIORITY] < TIME_LIMIT_1) {
++                            swtch(&c->context, &p->context);
++                            p->queue_ticks[LOW_PRIORITY]++;
++                            p->time_slice_used++;
++                        }
++                        c->proc = 0;
++                    }
++                    release(&p->lock);
++                }
++            }
++        }
++
++        for (p = proc; p < &proc[NPROC]; p++) {
++            if (p->state == RUNNABLE && p->queue_level == LOW_PRIORITY) {
++                uint64 current_time = ticks;
++                p->waiting_time = current_time - p->last_scheduled;
++
++                if (p->waiting_time > WAIT_THRESH) {
++                    p->queue_level = HIGH_PRIORITY;
++                    p->tickets = p->original_tickets;  
++                }
++            }
++        }
++
++        if (!found_proc) {
++            asm volatile("nop"); 
++        }
+     }
+-  }
+ }
+ 
++
++
++
++
++
+ // Switch to scheduler.  Must hold only p->lock
+ // and have changed proc->state. Saves and restores
+ // intena because intena is a property of this
+diff --git a/kernel/proc.h b/kernel/proc.h
+index d021857..d12bd5f 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -81,6 +81,10 @@ struct trapframe {
+ 
+ enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
+ 
++
++
++#define HIGH_PRIORITY 0 
++#define LOW_PRIORITY 1 //offline 
+ // Per-process state
+ struct proc {
+   struct spinlock lock;
+@@ -104,4 +108,17 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++
++
++  //offline 
++    int tickets;           
++    int original_tickets; 
++    int current_tickets;  
++    int queue_level;       
++    int time_slice_used;    
++    int waiting_time;
++    int times_scheduled;       
++    uint queue_ticks[2]; 
++    uint64 last_scheduled;
++
+ };
+diff --git a/kernel/pstat.h b/kernel/pstat.h
+new file mode 100644
+index 0000000..83b8a07
+--- /dev/null
++++ b/kernel/pstat.h
+@@ -0,0 +1,19 @@
++#ifndef _PSTAT_H_
++#define _PSTAT_H_
++
++#include "param.h"
++#include "types.h"
++
++struct pstat {
++    int pid[NPROC];              
++    int inuse[NPROC];            
++    int inQ[NPROC];               
++    int waiting_time[NPROC];       
++    int running_time[NPROC];      
++    int times_scheduled[NPROC];   
++    int tickets_original[NPROC];  
++    int tickets_current[NPROC];    
++    uint queue_ticks[NPROC][2];    
++};
++
++#endif // _PSTAT_H_
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index ed65409..5687667 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -101,6 +101,9 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++//offline 
++extern uint64 sys_settickets(void);
++extern uint64 sys_getpinfo(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -126,6 +129,9 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++//offline
++[SYS_settickets]   sys_settickets,
++[SYS_getpinfo]   sys_getpinfo,
+ };
+ 
+ void
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index bc5f356..36d64db 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -20,3 +20,7 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++
++//offline 
++#define SYS_settickets 22
++#define SYS_getpinfo 23
+\ No newline at end of file
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index 3b4d5bd..56f4c48 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -5,6 +5,65 @@
+ #include "memlayout.h"
+ #include "spinlock.h"
+ #include "proc.h"
++#include "pstat.h"
++
++//offline 
++extern struct proc proc[NPROC];
++uint64
++sys_settickets(void) {
++    int number;
++    argint(0, &number); 
++    struct proc *p = myproc();
++    p->tickets = number;
++    p->original_tickets = number;
++    printf("setticket was called with the value of %d", number);
++    return 0;
++}
++uint64
++sys_getpinfo(void)
++{
++    uint64 addr;
++    struct pstat pinfo;
++
++    argaddr(0, &addr) ;
++
++    for (int i = 0; i < NPROC; i++) {
++        pinfo.inuse[i] = 0;
++        pinfo.pid[i] = 0;
++        pinfo.inQ[i] = -1;
++        pinfo.waiting_time[i] = 0;
++        pinfo.running_time[i] = 0;
++        pinfo.times_scheduled[i] = 0;
++        pinfo.tickets_original[i] = 0;
++        pinfo.tickets_current[i] = 0;
++        pinfo.queue_ticks[i][0] = 0;
++        pinfo.queue_ticks[i][1] = 0;
++    }
++
++    for (int i = 0; i < NPROC; i++) {
++        struct proc *p = &proc[i];
++        if (p->state != UNUSED) {
++            pinfo.inuse[i] = 1;
++            pinfo.pid[i] = p->pid;
++            pinfo.inQ[i] = p->queue_level;              
++            pinfo.waiting_time[i] = p->waiting_time;    
++            pinfo.running_time[i] = p->time_slice_used; 
++            pinfo.times_scheduled[i] = p->times_scheduled;
++            pinfo.tickets_original[i] = p->original_tickets;
++            pinfo.tickets_current[i] = p->current_tickets;  
++            pinfo.queue_ticks[i][0] = p->queue_ticks[0];     
++            pinfo.queue_ticks[i][1] = p->queue_ticks[1];     
++        }
++    }
++
++    if (copyout(myproc()->pagetable, addr, (char *)&pinfo, sizeof(pinfo)) < 0)
++        return -1;
++
++printf("test proc info() was invoked");
++    return 0;
++}
++
++
+ 
+ uint64
+ sys_exit(void)
+diff --git a/user/dummyproc.c b/user/dummyproc.c
+new file mode 100644
+index 0000000..c03b7c3
+--- /dev/null
++++ b/user/dummyproc.c
+@@ -0,0 +1,42 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++void run_loop(int iterations) {
++    for (int i = 0; i < iterations; i++) {
++        if (i % 10000 == 0) {
++            sleep(1); 
++        }
++    }
++}
++
++int main(int argc, char *argv[]) {
++    if (argc < 3) {
++        printf("Usage: dummyproc <tickets> <iterations>\n");
++        exit(1);
++    }
++
++    int tickets = atoi(argv[1]);
++    int iterations = atoi(argv[2]);
++
++    settickets(tickets); 
++
++
++    int pid = fork();
++    
++    if (pid < 0) {
++        printf("Fork failed\n");
++        exit(1);
++    } else if (pid == 0) { // Child process
++        run_loop(iterations / 2); 
++        exit(1);
++    } else { // Parent process
++        for (int i = 0; i < iterations; i++) {
++        
++         }
++        int status;
++        wait(&status); 
++    }
++
++    exit(1);
++}
+diff --git a/user/testprocinfo.c b/user/testprocinfo.c
+new file mode 100644
+index 0000000..16316b4
+--- /dev/null
++++ b/user/testprocinfo.c
+@@ -0,0 +1,36 @@
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++
++#include "kernel/pstat.h" 
++
++int main(int argc, char *argv[]) {
++    struct pstat pstat;
++    
++    if (getpinfo(&pstat) < 0) {
++        printf("Error retrieving process info\n");
++        exit(1);
++    }
++
++    printf("\nPID | In Use | In Q | Waiting Time | Running Time | # Times Scheduled | Original Tickets | Current Tickets | q0 | q1\n");
++    printf("----------------------------------------------------------------------------------------\n");
++
++    for (int i = 0; i < NPROC; i++) {
++        if (pstat.inuse[i]) {
++            printf("%d  |   %d   |  %d  |      %d      |      %d      |        %d         |         %d       |        %d       | %d | %d\n",
++                   pstat.pid[i],
++                   pstat.inuse[i],
++                   pstat.inQ[i],
++                   pstat.waiting_time[i],
++                   pstat.running_time[i],
++                   pstat.times_scheduled[i],
++                   pstat.tickets_original[i],
++                   pstat.tickets_current[i],
++                   pstat.queue_ticks[0][i],
++                   pstat.queue_ticks[1][i]);
++        }
++    }
++
++    exit(1);
++}
+\ No newline at end of file
+diff --git a/user/user.h b/user/user.h
+index 04013ca..6f03d61 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -1,3 +1,4 @@
++#include "../kernel/pstat.h" 
+ struct stat;
+ 
+ // system calls
+@@ -23,6 +24,11 @@ char* sbrk(int);
+ int sleep(int);
+ int uptime(void);
+ 
++//offline
++int settickets(int);
++int getpinfo(struct pstat *pinfo);
++
++
+ // ulib.c
+ int stat(const char*, struct stat*);
+ char* strcpy(char*, const char*);
+diff --git a/user/usys.pl b/user/usys.pl
+index 01e426e..b44b1f8 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -36,3 +36,6 @@ entry("getpid");
+ entry("sbrk");
+ entry("sleep");
+ entry("uptime");
++
++entry("settickets");
++entry("getpinfo");
+\ No newline at end of file
